@@ -438,7 +438,10 @@ def _contour_from_mask(mask_pts, mask_type):
     elif mask_type == 'mask_circle':
         pass
     elif mask_type == 'mask_polygon':
-        pass
+        contour_build = []
+        for pt in mask_pts:
+            contour_build.append(list(pt))
+        contour = [np.array(contour_build)]
     else:
         print('Error unrecognised mask type')
         raise Exception

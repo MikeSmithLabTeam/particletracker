@@ -1608,6 +1608,23 @@ def _find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
     return aux_df
 
 
+def _clean_coords(coords):
+    """Helper to standardize coordinates into list-of-lists format."""
+    clean_c = []
+    if coords is not None:
+        is_single_point = (
+            isinstance(coords, (list, tuple, np.ndarray)) 
+            and len(coords) == 2 
+            and not isinstance(coords[0], (list, tuple, np.ndarray))
+        )
+        if is_single_point:
+            clean_c = [[float(coords[0]), float(coords[1])]]
+        else:
+            for pt in coords:
+                if len(pt) >= 2:
+                    clean_c.append([float(pt[0]), float(pt[1])])
+    return clean_c
+
 def _process_single_frame(args):
     """Worker function to process a single frame index."""
     idx, df_frame, frame_size, dilate_rad = args
@@ -1616,9 +1633,9 @@ def _process_single_frame(args):
     gbs = find_grain_boundaries(masks)
     tj = find_triple_junction(gbs)
 
-    results = [(idx, "TJ", tj)]
+    results = [(idx, "TJ", 0, _clean_coords(tj))]
     for gb_idx, gb_data in enumerate(gbs):
-        results.append((idx, f"GB{gb_idx}", gb_data))
+        results.append((idx, f"GB{gb_idx}", 0, _clean_coords(gb_data)))
 
     return results
 
@@ -1640,39 +1657,91 @@ def find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
 
     total_frames = len(indices)
 
-    if total_frames <= 1000:
-        for i, idx in enumerate(tqdm(indices, desc="Finding TJ and GB Coords (Sequential)")):
-            frame_df = df.loc[idx] if idx in df.index else df
-            masks = construct_mask(frame_df, frame_size, dilate_rad)
-            gbs = find_grain_boundaries(masks)
-            tj = find_triple_junction(gbs)
-            
-            aux_df = add_to_aux_frame_df(aux_df, idx, "TJ", tj)
-            aux_df = add_to_aux_frame_df(aux_df, idx, "GB0", gbs[0])
-            aux_df = add_to_aux_frame_df(aux_df, idx, "GB1", gbs[1])
-            aux_df = add_to_aux_frame_df(aux_df, idx, "GB2", gbs[2])
+    # Pre-filter only required columns to minimize serialization overhead
+    req_cols = [c for c in ['crystal_id', 'x', 'y', 'r'] if c in df.columns]
+    slim_df = df[req_cols] if req_cols else df
 
-        return aux_df
+    # Vectorized fast group slice using numpy.unique (orders of magnitude faster than df.groupby)
+    print("Indexing particle dataframe by frame...")
+    frame_dict = {}
+    try:
+        idx_arr = np.asarray(slim_df.index)
+        data_arr = slim_df.to_numpy()
+        # If sorted or mostly sorted by frame, find cut points in C without DataFrame grouping
+        order = np.argsort(idx_arr, kind='mergesort')
+        sorted_idx = idx_arr[order]
+        sorted_data = data_arr[order]
+        unique_frames, cut_indices = np.unique(sorted_idx, return_index=True)
+        slices = np.split(sorted_data, cut_indices[1:])
+        frame_dict = dict(zip(unique_frames, slices))
+    except Exception:
+        # Fallback if index format is irregular
+        frame_dict = {}
 
-    tasks = [(idx, df.loc[[idx]], frame_size, dilate_rad) for idx in indices]
+    all_dfs = []
+    if aux_df is not None and not aux_df.empty:
+        work_aux = aux_df.copy()
+        if 'frame' in work_aux.columns and work_aux.index.name != 'frame':
+            work_aux = work_aux.set_index('frame')
+        all_dfs.append(work_aux)
+
+    empty_arr = np.empty((0, 4))
+
+    if total_frames <= 100:
+        batch_records = []
+        for idx in tqdm(indices, desc="Finding TJ and GB Coords (Sequential)"):
+            frame_data = frame_dict.get(idx, empty_arr)
+            res = _process_single_frame((idx, frame_data, frame_size, dilate_rad))
+            for idx_val, entity_type, entity_id, clean_coords in res:
+                batch_records.append({
+                    'frame': idx_val,
+                    'entity_type': entity_type,
+                    'entity_id': entity_id,
+                    'coords': clean_coords
+                })
+        if batch_records:
+            batch_df = pd.DataFrame(batch_records).set_index('frame')
+            batch_df['entity_type'] = batch_df['entity_type'].astype('string')
+            batch_df['entity_id'] = batch_df['entity_id'].astype('int64')
+            all_dfs.append(batch_df)
+
+        return pd.concat(all_dfs, axis=0) if len(all_dfs) > 1 else (all_dfs[0] if all_dfs else pd.DataFrame())
 
     NUM_WORKERS = max(1, (os.cpu_count() or 2) - 1)
-    all_results = []
+    BATCH_SIZE = 2000
+
+    # max_tasks_per_child removed to avoid costly process-spawning cycles on Windows
     with ProcessPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        for result in tqdm(
-            executor.map(_process_single_frame, tasks),
-            total=len(tasks),
-            desc=f"Finding TJ and GB Coords (Parallel) workers={NUM_WORKERS}",
-        ):
-            all_results.extend(result)
+        with tqdm(total=total_frames, desc=f"Finding TJ and GB Coords (Parallel) workers={NUM_WORKERS}") as pbar:
+            for start_idx in range(0, total_frames, BATCH_SIZE):
+                batch_indices = indices[start_idx : start_idx + BATCH_SIZE]
+                tasks = [
+                    (idx, frame_dict.get(idx, empty_arr), frame_size, dilate_rad)
+                    for idx in batch_indices
+                ]
 
-    # Merge results sequentially into aux_df
-    for idx, key, data in all_results:
-        aux_df = add_to_aux_frame_df(aux_df, idx, key, data)
+                batch_records = []
+                for result in executor.map(_process_single_frame, tasks, chunksize=100):
+                    for idx_val, entity_type, entity_id, clean_coords in result:
+                        batch_records.append({
+                            'frame': idx_val,
+                            'entity_type': entity_type,
+                            'entity_id': entity_id,
+                            'coords': clean_coords
+                        })
+                    pbar.update(1)
 
-    return aux_df
+                if batch_records:
+                    batch_df = pd.DataFrame(batch_records).set_index('frame')
+                    batch_df['entity_type'] = batch_df['entity_type'].astype('string')
+                    batch_df['entity_id'] = batch_df['entity_id'].astype('int64')
+                    all_dfs.append(batch_df)
+
+    if not all_dfs:
+        return pd.DataFrame()
+    return pd.concat(all_dfs, axis=0) if len(all_dfs) > 1 else all_dfs[0]
     
-###
+######################################################
 
 
 def _clean_coords(coords):
@@ -1788,7 +1857,8 @@ def find_tj_gb_coords_(aux_df, df, *args, parameters=None, **kwargs):
         with ProcessPoolExecutor(
             max_workers=NUM_WORKERS, 
             initializer=_init_worker, 
-            initargs=(df,)
+            initargs=(df,),
+            max_tasks_per_child=200,
         ) as executor:
             for result_batch in tqdm(
                 executor.map(_process_single_frame, tasks, chunksize=200),
@@ -1872,7 +1942,7 @@ def find_tj_gb_coords_(aux_df, df, *args, parameters=None, **kwargs):
         
     # return pd.concat([work_aux, new_df], axis=0)
 
-###
+#################################################################################
 
 @time_it
 @error_handling

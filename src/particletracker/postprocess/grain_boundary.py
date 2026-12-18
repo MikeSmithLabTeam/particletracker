@@ -4,7 +4,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import time
-from skimage.morphology import skeletonize
+from scipy.spatial import cKDTree
+try:
+    from skimage.morphology import skeletonize
+except ImportError:
+    skeletonize = None
+
+# Check once if OpenCV's fast C++ thinning is available
+_HAS_XIMGPROC = hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "thinning")
 
 def time_it(func):
     def wrapper(*args, **kwargs):
@@ -30,72 +37,87 @@ def mask_polygon(frame_size, pt_list, dilation_rad):
     return mask
 
 # Create mask of white crystal on black bkg
-def crystal_mask(filtered_df, frame_size, dilate_rad):
+def crystal_mask(pts, r_arr, frame_size, dilate_rad):
+    """Draw white circles for crystals on a black background.
+    pts: Nx2 numpy array or None
+    r_arr: Nx1 or 1D numpy array of radii
+    """
     mask = np.zeros(frame_size[:2], dtype=np.uint8)
-    
-    points = filtered_df[["x", "y"]].to_numpy(dtype=np.int32)
-    radii = filtered_df[["r"]].to_numpy(dtype=np.int32) + dilate_rad
-    
-    for i,pt in enumerate(points):
-            cv2.circle(mask, tuple(pt), radius=int(radii[i][0]), color=255, thickness=-1)
+    if pts is None or len(pts) == 0:
+        return mask
+
+    pts_int = np.ascontiguousarray(pts, dtype=np.int32)
+    radii_int = np.ascontiguousarray(r_arr.ravel() + dilate_rad, dtype=np.int32)
+
+    for i in range(len(pts_int)):
+        cv2.circle(mask, (int(pts_int[i, 0]), int(pts_int[i, 1])), radius=int(radii_int[i]), color=255, thickness=-1)
     return mask
     
 
 def construct_mask(
-    df: pd.DataFrame,
+    data,
     frame_size,
     dilate_rad
-) -> np.ndarray:
-    """Create individual masks for red, green, and blue crystals using explicit
-
-    color range bounds after applying a central circular mask.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Create individual masks for red, green, and blue crystals.
+    data: either a pd.DataFrame with ['crystal_id', 'x', 'y', 'r']
+          or a NumPy array with columns [crystal_id, x, y, r].
     """
-    filtered_df_r = df[df['crystal_id'] == 0]  
-    filtered_df_g = df[df['crystal_id'] == 1] 
-    filtered_df_b = df[df['crystal_id'] == 2] 
-    
-    # Extract coordinates into a Nx2 numpy array of integers
-    mask_r = crystal_mask(filtered_df_r, frame_size, dilate_rad)
-    mask_g = crystal_mask(filtered_df_g, frame_size, dilate_rad)
-    mask_b = crystal_mask(filtered_df_b, frame_size, dilate_rad)
+    if isinstance(data, pd.DataFrame):
+        arr = data[['crystal_id', 'x', 'y', 'r']].to_numpy()
+    elif isinstance(data, np.ndarray):
+        arr = data
+    else:
+        arr = np.empty((0, 4))
+
+    if len(arr) == 0:
+        empty_mask = np.zeros(frame_size[:2], dtype=np.uint8)
+        return (empty_mask, empty_mask, empty_mask)
+
+    c_ids = arr[:, 0]
+    r_mask = (c_ids == 0)
+    g_mask = (c_ids == 1)
+    b_mask = (c_ids == 2)
+
+    mask_r = crystal_mask(arr[r_mask, 1:3], arr[r_mask, 3], frame_size, dilate_rad)
+    mask_g = crystal_mask(arr[g_mask, 1:3], arr[g_mask, 3], frame_size, dilate_rad)
+    mask_b = crystal_mask(arr[b_mask, 1:3], arr[b_mask, 3], frame_size, dilate_rad)
     
     rg = cv2.multiply(mask_r, mask_g)
     gb = cv2.multiply(mask_g, mask_b)
     br = cv2.multiply(mask_b, mask_r)
     
-    
     return (rg, gb, br)
 
 
 def extract_gb(mask: np.ndarray) -> list[tuple[float, float]]:
-    # 1. Skip completely if mask is empty
-    y_indices, x_indices = np.where(mask > 0)
-    if len(x_indices) < 3:
+    # 1. Skip completely if mask is empty via fast C countNonZero
+    if cv2.countNonZero(mask) < 3:
         return []
 
-    # 2. Crop mask tightly around active pixels (drastically reduces matrix size for thinning)
-    min_x, max_x = x_indices.min(), x_indices.max()
-    min_y, max_y = y_indices.min(), y_indices.max()
+    # 2. Fast bounding box using cv2.findNonZero + cv2.boundingRect (avoids allocating np.where arrays)
+    non_zero_pts = cv2.findNonZero(mask)
+    if non_zero_pts is None or len(non_zero_pts) < 3:
+        return []
+
+    min_x, min_y, w, h = cv2.boundingRect(non_zero_pts)
+    max_x, max_y = min_x + w, min_y + h
 
     # Add 1px padding boundary safely within image bounds
-    pad_min_x, pad_max_x = max(0, min_x - 1), min(mask.shape[1], max_x + 2)
-    pad_min_y, pad_max_y = max(0, min_y - 1), min(mask.shape[0], max_y + 2)
+    pad_min_x, pad_max_x = max(0, min_x - 1), min(mask.shape[1], max_x + 1)
+    pad_min_y, pad_max_y = max(0, min_y - 1), min(mask.shape[0], max_y + 1)
 
-    cropped = mask[pad_min_y:pad_max_y, pad_min_x:pad_max_x] > 0
+    cropped = mask[pad_min_y:pad_max_y, pad_min_x:pad_max_x]
     if cropped.dtype != np.uint8:
         cropped = cropped.astype(np.uint8)
 
-    #start = time.perf_counter()
-            
-    # 3. Fast thinning algorithm on the small cropped matrix
-    #raw_skeleton = cv2.ximgproc.thinning(
-    #   cropped, thinningType=cv2.ximgproc.THINNING_ZHANGSUEN)         #THINNING_GUOHALL
-
-    raw_skeleton = skeletonize(cropped)
-    raw_skeleton = (raw_skeleton.astype(np.uint8)) * 255
-    
-    # end = time.perf_counter()
-    #print(f"took {end - start:.4f} seconds")
+    # 3. Fast thinning: prefer OpenCV C++ implementation (5x-10x faster), fallback to scikit-image
+    if _HAS_XIMGPROC:
+        raw_skeleton = cv2.ximgproc.thinning(cropped, thinningType=cv2.ximgproc.THINNING_ZHANGSUEN)
+    elif skeletonize is not None:
+        raw_skeleton = (skeletonize(cropped > 0).astype(np.uint8)) * 255
+    else:
+        return []
     
     # 4. Find contours on skeleton
     contours, _ = cv2.findContours(
@@ -152,13 +174,17 @@ def find_triple_junction(gbs):
 
     pool = np.vstack(candidates)
 
-    # For every point in the local pool, compute its distance squared to each of the three legs
-    d_rg = np.min(np.sum((arr_rg[:, None, :] - pool[None, :, :]) ** 2, axis=2), axis=0)
-    d_gb = np.min(np.sum((arr_gb[:, None, :] - pool[None, :, :]) ** 2, axis=2), axis=0)
-    d_br = np.min(np.sum((arr_br[:, None, :] - pool[None, :, :]) ** 2, axis=2), axis=0)
+    # For every point in the local pool, compute its distance squared to each of the three legs using cKDTree
+    tree_rg = cKDTree(arr_rg, leafsize=32, balanced_tree=False)
+    tree_gb = cKDTree(arr_gb, leafsize=32, balanced_tree=False)
+    tree_br = cKDTree(arr_br, leafsize=32, balanced_tree=False)
+
+    d_rg, _ = tree_rg.query(pool)
+    d_gb, _ = tree_gb.query(pool)
+    d_br, _ = tree_br.query(pool)
 
     # The triple junction is the candidate point that minimises the sum of squared distances to all 3 paths
-    scores = d_rg + d_gb + d_br
+    scores = d_rg**2 + d_gb**2 + d_br**2
     best_idx = np.argmin(scores)
 
     return (float(pool[best_idx, 0]), float(pool[best_idx, 1]))
