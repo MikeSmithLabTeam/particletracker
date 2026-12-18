@@ -1,3 +1,4 @@
+from functools import lru_cache
 import matplotlib.pyplot as plt
 import matplotlib.colors as colors
 import matplotlib as mpl
@@ -47,6 +48,7 @@ def colour_array(subset_df, f, parameters):
     return (colours, colourbar)
 
 
+@lru_cache(maxsize=16)
 def create_colourbar(w,h, cmap, cmap_min, cmap_max):
     """
     Create a colorbar as a NumPy array with specified dimensions and colormap.
@@ -93,14 +95,14 @@ def create_colourbar(w,h, cmap, cmap_min, cmap_max):
 
     fig.canvas.draw()
     # Save figure to bytes buffer
-    buf = io.BytesIO()
-    fig.savefig(buf, format='png', dpi=dpi, bbox_inches='tight', 
-                pad_inches=0, facecolor='none', edgecolor='none')
-    buf.seek(0)
-    
-    # Load with PIL and convert to numpy
-    img = Image.open(buf)
-    colorbar_image = np.array(img)
+    with io.BytesIO() as buf:
+        fig.savefig(buf, format='png', dpi=dpi, bbox_inches='tight', 
+                    pad_inches=0, facecolor='none', edgecolor='none')
+        buf.seek(0)
+        
+        # Load with PIL and convert to numpy
+        with Image.open(buf) as img:
+            colorbar_image = np.array(img)
     
     #convert rgba to rgb
     colorbar_image = colorbar_image[:, :, :3]

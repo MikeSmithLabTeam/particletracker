@@ -7,7 +7,7 @@ from labvision.video import WriteVideo
 from labvision.images.basics import display
 
 from . import annotation_methods as am
-from ..general.parameters import get_method_name, get_param_val, get_method_key
+from ..general.parameters import get_method_name, get_param_val, get_method_key, get_span
 
 
 
@@ -58,30 +58,52 @@ class TrackingAnnotator:
 
         self.cap.set_frame(start)
 
-        auxiliary_methods = ['plot_tj_gb']  
-        
+        auxiliary_methods = ['plot_tj_gb']
+        max_span = get_span(self.parameters['annotate'])
+        has_df_index = not df.empty
+        has_aux_index = aux_df is not None and not aux_df.empty
 
-        #Do the annotation
-        for f in tqdm(range(start, stop, step), 'Annotating'):
-            frame = self.cap.read_frame()
-            
-            try:
-                for method in self.parameters['annotate']['annotate_method']:
-                    method_name, call_num = get_method_name(method)
-                    if method_name in auxiliary_methods:
-                        # Auxiliary methods take the current frame/df and return the populated auxiliary DataFrame
-                        frame = getattr(am, method_name)(aux_df.copy(), frame, f_index=f, parameters=self.parameters, call_num=call_num, section='annotate')
+        try:
+            #Do the annotation
+            for f in tqdm(range(start, stop, step), 'Annotating'):
+                frame = self.cap.read_frame()
+                
+                try:
+                    if has_df_index:
+                        if max_span > 1:
+                            df_slice = df.loc[max(0, f - max_span):f + max_span].copy()
+                        elif f in df.index:
+                            df_slice = df.loc[[f]].copy()
+                        else:
+                            df_slice = df.iloc[0:0]
                     else:
-                        frame = getattr(am, method_name)(df.copy(), frame, f_index=f, parameters=self.parameters, call_num=call_num, section='annotate')
-            except:
-                print('No data to annotate')
+                        df_slice = df
 
+                    if has_aux_index and f in aux_df.index:
+                        aux_slice = aux_df.loc[[f]].copy()
+                    elif aux_df is not None:
+                        aux_slice = aux_df.iloc[0:0]
+                    else:
+                        aux_slice = aux_df
+
+                    for method in self.parameters['annotate']['annotate_method']:
+                        method_name, call_num = get_method_name(method)
+                        if method_name in auxiliary_methods:
+                            # Auxiliary methods take the current frame/df and return the populated auxiliary DataFrame
+                            frame = getattr(am, method_name)(aux_slice, frame, f_index=f, parameters=self.parameters, call_num=call_num, section='annotate')
+                        else:
+                            frame = getattr(am, method_name)(df_slice, frame, f_index=f, parameters=self.parameters, call_num=call_num, section='annotate')
+                except:
+                    print('No data to annotate')
+
+                if f_index is None and video_output:
+                    output_vid.add_frame(frame)
+        finally:
             if f_index is None and video_output:
-                output_vid.add_frame(frame)
+                output_vid.close()
 
-        # close movie or return annotated frame
+        # return annotated frame
         if f_index is None and video_output:
-            output_vid.close()
             print('Annotation complete')
         else:
             return frame

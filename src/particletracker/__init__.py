@@ -71,6 +71,9 @@ def batchprocess(moviefilter, settings_filename=None, data_dir=None):
 
     for filename in BatchProcess(moviefilter):
         tracker = PTWorkflow(video_filename=filename, param_filename=settings_filename)
-        tracker.process()
+        try:
+            tracker.process()
+        finally:
+            tracker.close()
 
 

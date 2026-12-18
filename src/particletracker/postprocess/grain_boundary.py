@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import time
 from scipy.spatial import cKDTree
+from scipy.ndimage import gaussian_filter1d
 try:
     from skimage.morphology import skeletonize
 except ImportError:
@@ -36,21 +37,21 @@ def mask_polygon(frame_size, pt_list, dilation_rad):
         
     return mask
 
-# Create mask of white crystal on black bkg
-def crystal_mask(pts, r_arr, frame_size, dilate_rad):
-    """Draw white circles for crystals on a black background.
-    pts: Nx2 numpy array or None
-    r_arr: Nx1 or 1D numpy array of radii
-    """
+def crystal_mask(df, frame_size, dilate_rad):
+    """Draw filled white circles at dataframe x/y coordinates on a black mask."""
     mask = np.zeros(frame_size[:2], dtype=np.uint8)
-    if pts is None or len(pts) == 0:
-        return mask
+    radius = int(round(dilate_rad))
 
-    pts_int = np.ascontiguousarray(pts, dtype=np.int32)
-    radii_int = np.ascontiguousarray(r_arr.ravel() + dilate_rad, dtype=np.int32)
+    if radius < 0:
+        raise ValueError("dilate_rad must be non-negative")
 
-    for i in range(len(pts_int)):
-        cv2.circle(mask, (int(pts_int[i, 0]), int(pts_int[i, 1])), radius=int(radii_int[i]), color=255, thickness=-1)
+    points = df[["x", "y"]].to_numpy(dtype=float)
+    if not np.isfinite(points).all():
+        raise ValueError("x and y coordinates must be finite")
+
+    for x, y in np.rint(points).astype(np.int32):
+        cv2.circle(mask, (int(x), int(y)), radius, 255, thickness=-1)
+
     return mask
     
 
@@ -59,112 +60,156 @@ def construct_mask(
     frame_size,
     dilate_rad
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Create individual masks for red, green, and blue crystals.
+    """Create individual masks for red, green, and blue gbs.
     data: either a pd.DataFrame with ['crystal_id', 'x', 'y', 'r']
           or a NumPy array with columns [crystal_id, x, y, r].
     """
-    if isinstance(data, pd.DataFrame):
-        arr = data[['crystal_id', 'x', 'y', 'r']].to_numpy()
-    elif isinstance(data, np.ndarray):
-        arr = data
-    else:
-        arr = np.empty((0, 4))
+    gb_01 = data[data['gb01']]
+    gb_02 = data[data['gb02']]
+    gb_12 = data[data['gb12']]
 
-    if len(arr) == 0:
-        empty_mask = np.zeros(frame_size[:2], dtype=np.uint8)
-        return (empty_mask, empty_mask, empty_mask)
+    mask_01 = crystal_mask(gb_01, frame_size, dilate_rad)
+    mask_02 = crystal_mask(gb_02, frame_size, dilate_rad)
+    mask_12 = crystal_mask(gb_12, frame_size, dilate_rad)
 
-    c_ids = arr[:, 0]
-    r_mask = (c_ids == 0)
-    g_mask = (c_ids == 1)
-    b_mask = (c_ids == 2)
-
-    mask_r = crystal_mask(arr[r_mask, 1:3], arr[r_mask, 3], frame_size, dilate_rad)
-    mask_g = crystal_mask(arr[g_mask, 1:3], arr[g_mask, 3], frame_size, dilate_rad)
-    mask_b = crystal_mask(arr[b_mask, 1:3], arr[b_mask, 3], frame_size, dilate_rad)
     
-    rg = cv2.multiply(mask_r, mask_g)
-    gb = cv2.multiply(mask_g, mask_b)
-    br = cv2.multiply(mask_b, mask_r)
-    
-    return (rg, gb, br)
+    return (mask_01, mask_02, mask_12)
 
+def centerline_from_mask(mask: np.ndarray, smooth_sigma: float = 2.0) -> np.ndarray:
+    """Return the largest component's centerline as original-image (x, y) points."""
+    binary = (np.asarray(mask) > 0).astype(np.uint8)
+    if binary.ndim != 2:
+        raise ValueError("mask must be a 2D image")
+    if smooth_sigma < 0:
+        raise ValueError("smooth_sigma must be non-negative")
 
-def extract_gb(mask: np.ndarray) -> list[tuple[float, float]]:
-    # 1. Skip completely if mask is empty via fast C countNonZero
-    if cv2.countNonZero(mask) < 3:
-        return []
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if count <= 1:
+        return np.empty((0, 2), dtype=float)
 
-    # 2. Fast bounding box using cv2.findNonZero + cv2.boundingRect (avoids allocating np.where arrays)
-    non_zero_pts = cv2.findNonZero(mask)
-    if non_zero_pts is None or len(non_zero_pts) < 3:
-        return []
+    largest = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+    component = (labels == largest).astype(np.uint8)
 
-    min_x, min_y, w, h = cv2.boundingRect(non_zero_pts)
-    max_x, max_y = min_x + w, min_y + h
+    y, x = np.nonzero(component)
+    points = np.column_stack((x, y)).astype(np.float32)
+    if len(points) == 1:
+        return points.astype(float)
 
-    # Add 1px padding boundary safely within image bounds
-    pad_min_x, pad_max_x = max(0, min_x - 1), min(mask.shape[1], max_x + 1)
-    pad_min_y, pad_max_y = max(0, min_y - 1), min(mask.shape[0], max_y + 1)
+    rect = cv2.minAreaRect(points.reshape(-1, 1, 2))
+    box = cv2.boxPoints(rect)
+    edges = np.roll(box, -1, axis=0) - box
+    axis = edges[np.argmax(np.linalg.norm(edges, axis=1))]
+    axis /= np.linalg.norm(axis)
 
-    cropped = mask[pad_min_y:pad_max_y, pad_min_x:pad_max_x]
-    if cropped.dtype != np.uint8:
-        cropped = cropped.astype(np.uint8)
+    if axis[1] < 0 or (np.isclose(axis[1], 0) and axis[0] < 0):
+        axis = -axis
 
-    # 3. Fast thinning: prefer OpenCV C++ implementation (5x-10x faster), fallback to scikit-image
-    if _HAS_XIMGPROC:
-        raw_skeleton = cv2.ximgproc.thinning(cropped, thinningType=cv2.ximgproc.THINNING_ZHANGSUEN)
-    elif skeletonize is not None:
-        raw_skeleton = (skeletonize(cropped > 0).astype(np.uint8)) * 255
-    else:
-        return []
-    
-    # 4. Find contours on skeleton
-    contours, _ = cv2.findContours(
-        raw_skeleton, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE
+    normal = np.array([axis[1], -axis[0]])
+    along = points @ axis
+    across = points @ normal
+    padding = 2
+
+    transform = np.array([
+        [normal[0], normal[1], padding - across.min()],
+        [axis[0], axis[1], padding - along.min()],
+    ], dtype=np.float32)
+
+    width = int(np.ceil(np.ptp(across))) + 2 * padding + 1
+    height = int(np.ceil(np.ptp(along))) + 2 * padding + 1
+    rotated = cv2.warpAffine(
+        component * 255,
+        transform,
+        (width, height),
+        flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
     )
-    if not contours:
-        return []
 
-    longest_cnt = max(contours, key=len)
+    row_y, center_x = [], []
+    for y, row in enumerate(rotated):
+        occupied_x = np.flatnonzero(row)
+        if occupied_x.size:
+            row_y.append(y)
+            center_x.append((occupied_x[0] + occupied_x[-1]) / 2)
 
-    # 5. Shift coordinates back to full image space using vectorized C casting
-    pts = longest_cnt.reshape(-1, 2).astype(float)
-    pts[:, 0] += pad_min_x
-    pts[:, 1] += pad_min_y
+    center_x = np.asarray(center_x, dtype=float)
+    if smooth_sigma and len(center_x) > 2:
+        center_x = gaussian_filter1d(center_x, smooth_sigma, mode="nearest")
 
-    return pts.tolist()
+    aligned_points = np.column_stack((center_x, row_y))
+    inverse = cv2.invertAffineTransform(transform)
+    return aligned_points @ inverse[:, :2].T + inverse[:, 2]
 
-def find_grain_boundaries(
-    masks: tuple[np.ndarray, np.ndarray, np.ndarray],
-) -> tuple[list[tuple], list[tuple], list[tuple]]:
-    """Extracts centerlines via fast cropped skeletonization."""
-    return (
-        extract_gb(masks[0]),
-        extract_gb(masks[1]),
-        extract_gb(masks[2]),
-    )
+# def extract_02(mask: np.ndarray) -> list[tuple[float, float]]:
+#     # 1. Skip completely if mask is empty via fast C countNonZero
+#     if cv2.countNonZero(mask) < 3:
+#         return []
+
+#     # 2. Fast bounding box using cv2.findNonZero + cv2.boundingRect (avoids allocating np.where arrays)
+#     non_zero_pts = cv2.findNonZero(mask)
+#     if non_zero_pts is None or len(non_zero_pts) < 3:
+#         return []
+
+#     min_x, min_y, w, h = cv2.boundingRect(non_zero_pts)
+#     max_x, max_y = min_x + w, min_y + h
+
+#     # Add 1px padding boundary safely within image bounds
+#     pad_min_x, pad_max_x = max(0, min_x - 1), min(mask.shape[1], max_x + 1)
+#     pad_min_y, pad_max_y = max(0, min_y - 1), min(mask.shape[0], max_y + 1)
+
+#     cropped = mask[pad_min_y:pad_max_y, pad_min_x:pad_max_x]
+#     if cropped.dtype != np.uint8:
+#         cropped = cropped.astype(np.uint8)
+
+    
+
+#     # 3. Fast thinning: prefer OpenCV C++ implementation (5x-10x faster), fallback to scikit-image
+#     if _HAS_XIMGPROC:
+#         raw_skeleton = cv2.ximgproc.thinning(cropped, thinningType=cv2.ximgproc.THINNING_ZHANGSUEN)
+#     elif skeletonize is not None:
+#         raw_skeleton = (skeletonize(cropped > 0).astype(np.uint8)) * 255
+#     else:
+#         return []
+    
+#     # 4. Find contours on skeleton
+#     contours, _ = cv2.findContours(
+#         raw_skeleton, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE
+#     )
+#     if not contours:
+#         return []
+
+#     longest_cnt = max(contours, key=len)
+
+#     # 5. Shift coordinates back to full image space using vectorized C casting
+#     pts = longest_cnt.reshape(-1, 2).astype(float)
+#     pts[:, 0] += pad_min_x
+#     pts[:, 1] += pad_min_y
+
+#     return pts.tolist()
+
+# def find_grain_boundaries(
+#     masks: tuple[np.ndarray, np.ndarray, np.ndarray],
+# ) -> tuple[list[tuple], list[tuple], list[tuple]]:
+#     """Extracts centerlines via fast cropped skeletonization."""
+#     return (
+#         extract_02(masks[0]),
+#         extract_02(masks[1]),
+#         extract_02(masks[2]),
+#     )
 
 def find_triple_junction(gbs):
     """Finds the triple junction by locating the point that minimizes the 
     combined squared distance to all three distinct grain boundary centre lines.
     """
-    gb_rg, gb_gb, gb_br = gbs
-
-    arr_rg = np.array(gb_rg) if gb_rg else np.empty((0, 2))
-    arr_gb = np.array(gb_gb) if gb_gb else np.empty((0, 2))
-    arr_br = np.array(gb_br) if gb_br else np.empty((0, 2))
-
-    if len(arr_rg) == 0 or len(arr_gb) == 0 or len(arr_br) == 0:
-        return (0.0, 0.0)
+    arr_01, arr_02, arr_12 = gbs
 
     # Use the mean centroid of all lines as a robust initial search anchor
-    all_pts = np.vstack([arr_rg, arr_gb, arr_br])
+    all_pts = np.vstack([arr_01, arr_02, arr_12])
     anchor = np.mean(all_pts, axis=0)
 
     # Collect points from each boundary within a local radius of the anchor
     candidates = []
-    for arr in [arr_rg, arr_gb, arr_br]:
+    for arr in [arr_01, arr_02, arr_12]:
         dists_sq = np.sum((arr - anchor) ** 2, axis=1)
         mask = dists_sq < 150**2
         if np.any(mask):
@@ -175,16 +220,16 @@ def find_triple_junction(gbs):
     pool = np.vstack(candidates)
 
     # For every point in the local pool, compute its distance squared to each of the three legs using cKDTree
-    tree_rg = cKDTree(arr_rg, leafsize=32, balanced_tree=False)
-    tree_gb = cKDTree(arr_gb, leafsize=32, balanced_tree=False)
-    tree_br = cKDTree(arr_br, leafsize=32, balanced_tree=False)
+    tree_01 = cKDTree(arr_01, leafsize=32, balanced_tree=False)
+    tree_02 = cKDTree(arr_02, leafsize=32, balanced_tree=False)
+    tree_12 = cKDTree(arr_12, leafsize=32, balanced_tree=False)
 
-    d_rg, _ = tree_rg.query(pool)
-    d_gb, _ = tree_gb.query(pool)
-    d_br, _ = tree_br.query(pool)
+    d_01, _ = tree_01.query(pool)
+    d_02, _ = tree_02.query(pool)
+    d_12, _ = tree_12.query(pool)
 
     # The triple junction is the candidate point that minimises the sum of squared distances to all 3 paths
-    scores = d_rg**2 + d_gb**2 + d_br**2
+    scores = d_01**2 + d_02**2 + d_12**2
     best_idx = np.argmin(scores)
 
     return (float(pool[best_idx, 0]), float(pool[best_idx, 1]))

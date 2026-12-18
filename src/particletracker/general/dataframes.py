@@ -3,6 +3,8 @@ import functools
 import pandas as pd
 import numpy as np
 import os
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ..customexceptions import error_with_hint
 
@@ -27,42 +29,40 @@ class DataManager:
     @property
     def track_store(self):
         """Lazy loading of tracking data"""
-        #if self._stores[0] is None:
-        self._stores[0] = DataRead(
-                f"{self.base_filename}_track.parquet",
-                self.temp_filename,
-                output_filename=f"{self.base_filename}_link.parquet",
-                store_index=0)
-        self._stores[0]
-
+        if self._stores[0] is None:
+            self._stores[0] = DataRead(
+                    f"{self.base_filename}_track.parquet",
+                    self.temp_filename,
+                    output_filename=f"{self.base_filename}_link.parquet",
+                    store_index=0)
         return self._stores[0]
 
     @property
     def link_store(self):
         """Lazy loading of tracking data"""
-        #if self._stores[1] is None:
-        self._stores[1] = DataRead(
-                f"{self.base_filename}_link.parquet",
-                self.temp_filename,
-                output_filename=f"{self.base_filename}_postprocess.parquet",
-                store_index=1)
+        if self._stores[1] is None:
+            self._stores[1] = DataRead(
+                    f"{self.base_filename}_link.parquet",
+                    self.temp_filename,
+                    output_filename=f"{self.base_filename}_postprocess.parquet",
+                    store_index=1)
         return self._stores[1]
 
     @property
     def post_store(self):
         """Lazy loading of tracking data"""
-        #if self._stores[2] is None:
-        self._stores[2] = DataRead(
-                f"{self.base_filename}_postprocess.parquet",
-                self.temp_filename,
-                output_filename=None,
-                store_index=2)
+        if self._stores[2] is None:
+            self._stores[2] = DataRead(
+                    f"{self.base_filename}_postprocess.parquet",
+                    self.temp_filename,
+                    output_filename=None,
+                    store_index=2)
         return self._stores[2]
     
     @property
     def aux_store(self):
         """Lazy loading of arbitrary/extensible non-particle frame data"""
-        if not hasattr(self, '_aux_store') or self._aux_store is None:
+        if self._stores[3] is None:
             self._stores[3] = DataRead(
                 f"{self.base_filename}_aux.parquet",
                 self.temp_aux_filename,
@@ -222,15 +222,19 @@ def df_range(func):
 
 class DataWrite:
 
-    def __init__(self, output_filename):
+    def __init__(self, output_filename, flush_size=500):
         """Initialize output file for writing"""
         self._output_file = output_filename.replace('*', '')
         self._output_frames = []
         self._output_df = None
+        self._flush_size = flush_size
+        self._part_files = []
 
     def write_data(self, df, f_index=None):
         """
         Write data to output buffer, ignoring empty DataFrames.
+        Flushes to temporary Parquet chunks every `flush_size` frames
+        to keep memory usage bounded on long movies.
         """
         if df is None or df.empty:
             return  # Skip writing if there's no data
@@ -248,10 +252,7 @@ class DataWrite:
 
                 # Add missing columns from existing frame, preserving data
                 for col in missing_cols:
-                    if col in existing_frame:
-                        merged_df[col] = existing_frame[col].values
-                    else:
-                        merged_df[col] = np.nan
+                    merged_df[col] = np.nan
 
             # Set frame index and append
             merged_df.index = pd.Index(
@@ -259,12 +260,46 @@ class DataWrite:
             self._output_frames.append(merged_df)
             self._output_df = None
 
+            if len(self._output_frames) >= self._flush_size:
+                self._flush_chunk()
+
+    def _flush_chunk(self):
+        """Flush buffered frames to a temporary Parquet part file."""
+        if not self._output_frames:
+            return
+        chunk_df = pd.concat(self._output_frames)
+        self._output_frames.clear()
+        if chunk_df.empty:
+            return
+        part_path = f"{self._output_file}.part_{len(self._part_files)}.parquet"
+        chunk_df.to_parquet(part_path, engine="pyarrow")
+        self._part_files.append(part_path)
+
+    def _cleanup_parts(self):
+        for part_path in self._part_files:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+        self._part_files = []
+
     def close_output(self):
         """Save accumulated data and close output file, skipping if empty"""
         try:
             if self._output_df is not None and not self._output_df.empty:
                 print("close", self)
                 self._output_df.to_parquet(self._output_file, engine="pyarrow")
+            elif self._part_files:
+                self._flush_chunk()
+                schemas = [pq.read_schema(p) for p in self._part_files]
+                unified_schema = pa.unify_schemas(schemas)
+                with pq.ParquetWriter(self._output_file, unified_schema) as writer:
+                    for part_path in self._part_files:
+                        table = pq.read_table(part_path)
+                        if table.schema != unified_schema:
+                            table = table.cast(unified_schema)
+                        writer.write_table(table)
             elif self._output_frames:
                 final_df = pd.concat(self._output_frames)
                 if not final_df.empty:
@@ -273,6 +308,7 @@ class DataWrite:
             print(f'Error in writing data: {e}')
             raise
         finally:
+            self._cleanup_parts()
             self._output_df = None
             self._output_frames = []
             self._output_file = None

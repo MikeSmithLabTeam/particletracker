@@ -1,4 +1,5 @@
 
+import atexit
 import os
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor
@@ -11,6 +12,17 @@ _worker_ip = None
 _worker_parameters = None
 _worker_method = None
 _worker_use_preprocessor = True
+
+
+def _close_worker():
+    """Close worker video capture handle on process exit."""
+    global _worker_cap
+    if _worker_cap is not None:
+        try:
+            _worker_cap.close()
+        except Exception:
+            pass
+        _worker_cap = None
 
 
 def _init_worker(video_filename, parameters, use_preprocessor):
@@ -32,6 +44,7 @@ def _init_worker(video_filename, parameters, use_preprocessor):
     _worker_parameters = parameters
     _worker_use_preprocessor = use_preprocessor
     _worker_cap = ReadCropVideo(parameters=parameters, filename=video_filename)
+    atexit.register(_close_worker)
     _worker_ip = preprocess.Preprocessor(parameters) if use_preprocessor else None
     _worker_method = parameters['track']['track_method'][0]
 
@@ -50,6 +63,7 @@ def _track_one_frame(f):
         process can write results back out in the correct order.
     """
     frame = _worker_cap.read_frame(n=f)
+    _worker_cap.clear_cache()
 
     if _worker_ip is None:
         preprocessed_frame = frame
@@ -79,7 +93,7 @@ def track_frames_parallel(video_filename, parameters, frame_indices,
         max_workers = max(1, (os.cpu_count() or 1) - 1)
         max_workers = min(max_workers, len(frame_indices))
     if chunksize is None:
-        chunksize = max(1, len(frame_indices) // (max_workers * 4))
+        chunksize = min(50, max(1, len(frame_indices) // (max_workers * 4)))
 
     results = []
     with ProcessPoolExecutor(
@@ -94,6 +108,7 @@ def track_frames_parallel(video_filename, parameters, frame_indices,
         for f, df_frame in executor.map(_track_one_frame, frame_indices, chunksize=chunksize):
             if on_result is not None:
                 on_result(f, df_frame)
-            results.append((f, df_frame))
+            else:
+                results.append((f, df_frame))
 
     return results

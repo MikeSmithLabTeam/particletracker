@@ -12,15 +12,16 @@ from scipy.ndimage import gaussian_filter1d
 import pyarrow as pa
 import matplotlib.pyplot as plt
 from tqdm import tqdm
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from itertools import combinations
 
 from labvision import audio, video
 from moviepy.audio.io.AudioFileClip import AudioFileClip
 from ..general.parameters import param_parse, get_param_val
 from ..general.contour_parsing import reconstruct_contour_pts
 from ..general.dataframes import add_to_aux_frame_df
-from .grain_boundary import construct_mask, find_grain_boundaries, find_triple_junction
+from .grain_boundary import construct_mask, find_triple_junction, centerline_from_mask
 from ..customexceptions import *
 import time
 
@@ -851,31 +852,36 @@ def voronoi(df, *args,  **kwargs):
     -------
         updated dataframe including new column
     """
-    df['voronoi'] = pd.Series([[]] * len(df), index=df.index, dtype=object)
-    df['voronoi_counts'] = pd.Series(0, index=df.index, dtype='int64')
-    df['voronoi_area'] = pd.Series(np.nan, index=df.index, dtype=float)
-    
     f_index = kwargs['f_index']
 
-    if f_index is None:
-        #process all frames
-        indices = list(set(df.index.values.tolist()))
-    else:
-        #Just process frame of interest
-        indices=[f_index]
-
-    for f_index in tqdm(indices, desc="Processing Voroni"):
+    if f_index is not None:
+        if 'voronoi' not in df.columns:
+            df['voronoi'] = pd.Series([[]] * len(df), index=df.index, dtype=object)
+            df['voronoi_counts'] = pd.Series(0, index=df.index, dtype='int64')
+            df['voronoi_area'] = pd.Series(np.nan, index=df.index, dtype=float)
         points = df[['x', 'y']].loc[f_index].values
         frame_indices = df.loc[f_index].index
-
         vor = sp.Voronoi(points)
-
         flat_coords, counts = _get_voronoi_coords(vor)
-        
-        # Map them back into your frame slices
         df.loc[f_index, 'voronoi'] = pd.Series(flat_coords, index=frame_indices, dtype=object)
         df.loc[f_index, 'voronoi_counts'] = pd.Series(counts, index=frame_indices, dtype='int64')
         df.loc[f_index, 'voronoi_area'] = _voronoi_props(vor)
+        return df
+
+    all_coords = []
+    all_counts = []
+    all_areas = []
+    for _, frame_df in tqdm(df.groupby(level=0, sort=False), desc="Processing Voroni"):
+        points = frame_df[['x', 'y']].values
+        vor = sp.Voronoi(points)
+        flat_coords, counts = _get_voronoi_coords(vor)
+        all_coords.extend(flat_coords)
+        all_counts.extend(counts)
+        all_areas.append(_voronoi_props(vor))
+
+    df['voronoi'] = pd.Series(all_coords, index=df.index, dtype=object)
+    df['voronoi_counts'] = np.asarray(all_counts, dtype='int64')
+    df['voronoi_area'] = np.concatenate(all_areas) if all_areas else np.empty(0, dtype=float)
     return df
 
 def _get_voronoi_coords(vor):
@@ -1332,209 +1338,211 @@ def _crystal_id(df, *args, parameters=None, **kwargs):
 @param_parse
 def boundary_and_tj_id(df, *args, parameters=None, **kwargs):
     """
-    Identify particles with neighbours in differrent crystals.
-    requires hexatic_order, Neighbours(~20) and crystal_id to have been run.    
+    Classify boundary particles from the crystal IDs in their neighbor lists.
 
-    Parameters
-    ----------
-    min_neighours_gb 
-        minimum number of 2 different crystal in a particles neighbourhood, to be assigned GB
-    min_neighbours_tj
-        min number of 3 different crystals in a neighbourhood for a particle to be considered a triple junction.
-    
-    Args
-    ----
-    df
-        The dataframe in which all data is stored
-    f_index
-        Integer specifying the frame for which calculations need to be made.
-    parameters
-        Nested dictionary like object (same as .param files or output from general.param_file_creator.py)
+    A ``gbXY`` column is true when both crystals occur more than
+    ``min_neighbours_gb`` times among a particle's neighbors. ``is_boundary``
+    is true when any pair flag is true. ``is_triple_jn`` is true when at least
+    three crystals each exceed ``min_neighbours_tj``.
+
 
     Returns
     -------
-        updated dataframe including new columns "is_boundary" and "is_triple_junction", boolean denoting GB and TJ particles. 
+        Updated dataframe with one ``gbXY`` column per crystal pair, plus
+        ``is_boundary`` and a ``is_triple_jn`` column.
 
     """
-    #print('inside boundary id')
-    #define new columns
-    if 'is_triple_junction' not in df.columns:
-        df['is_boundary'] = pd.Series(np.nan, index=df.index, dtype=bool)
-        df['is_triple_junction'] = pd.Series(np.nan, index=df.index, dtype=bool)
+    for column in ("is_boundary", "is_triple_junction"):
+        if column not in df.columns:
+            df[column] = False
 
     f_index = kwargs['f_index']
     if f_index is None:
-        #process all frames
         indices = list(set(df.index.values.tolist()))
     else:
-        #Just process frame of interest
         indices=[f_index]
-    
+
+    crystal_ids = sorted(
+        int(crystal_id)
+        for crystal_id in df["crystal_id"].dropna().unique()
+        if crystal_id >= 0
+    )
+    pair_columns = [
+        _gb_pair_column_name(crystal_a, crystal_b)
+        for crystal_a, crystal_b in combinations(crystal_ids, 2)
+    ]
+    for column in pair_columns:
+        if column not in df.columns:
+            df[column] = False
+
     for f_index in indices:
-        df.loc[f_index,['is_boundary', 'is_triple_junction']] =_boundary_and_tj_id(df.loc[f_index], parameters=parameters)
+        frame_df = df.loc[f_index].copy()
+        if pair_columns:
+            frame_df[pair_columns] = False
+        frame_result = _boundary_and_tj_id(frame_df, parameters=parameters)
+        output_columns = [
+            "is_boundary", "is_triple_junction", *pair_columns
+        ]
+        df.loc[f_index, output_columns] = frame_result[output_columns]
     return df
+
+
+def _gb_pair_column_name(crystal_a, crystal_b):
+    pair = (
+        f"{crystal_a}{crystal_b}"
+        if crystal_b < 10
+        else f"{crystal_a}_{crystal_b}"
+    )
+    return f"gb{pair}"
+
 
 def _boundary_and_tj_id(df, *args, parameters=None, **kwargs):
-    """
-    Identify particles with neighbours in differrent crystals.
-    requires hexatic_order, Neighbours(~20) and crystal_id to have been run.    
+    """Set boundary flags from neighbor crystal counts for one frame."""
+    min_neighbours_gb = parameters["min_neighbours_gb"]
+    min_neighbours_tj = parameters["min_neighbours_tj"]
 
-    Parameters
-    ----------
-    min_neighours_gb 
-        minimum number of 2 different crystal in a particles neighbourhood, to be assigned GB
-    min_neighbours_tj
-        min number of 3 different crystals in a neighbourhood for a particle to be considered a triple junction.
+    crystal_ids = sorted(
+        int(crystal_id)
+        for crystal_id in df["crystal_id"].dropna().unique()
+        if crystal_id >= 0
+    )
+    valid_crystal_ids = set(crystal_ids)
+    crystal_by_particle = df.set_index("particle")["crystal_id"].to_dict()
+
+    neighbour_counts = []
+    for neighbours in df["neighbours"]:
+        neighbour_crystals = (
+            crystal_by_particle[particle]
+            for particle in neighbours
+            if particle in crystal_by_particle
+        )
+        neighbour_counts.append(
+            Counter(
+                int(crystal_id)
+                for crystal_id in neighbour_crystals
+                if pd.notna(crystal_id) and crystal_id in valid_crystal_ids
+            )
+        )
+
+    df["is_boundary"] = False
+    for crystal_a, crystal_b in combinations(crystal_ids, 2):
+        column = _gb_pair_column_name(crystal_a, crystal_b)
+        pair_flags = np.fromiter(
+            (
+                counts.get(crystal_a, 0) > min_neighbours_gb
+                and counts.get(crystal_b, 0) > min_neighbours_gb
+                for counts in neighbour_counts
+            ),
+            dtype=bool,
+            count=len(df),
+        )
+        df[column] = pair_flags
+        df["is_boundary"] |= pair_flags
+
     
-    Args
-    ----
-    df
-        The dataframe in which all data is stored
-    f_index
-        Integer specifying the frame for which calculations need to be made.
-    parameters
-        Nested dictionary like object (same as .param files or output from general.param_file_creator.py)
+    df["is_triple_junction"] = np.fromiter(
+        (
+            sum(count > min_neighbours_tj for count in counts.values()) >= 3
+            for counts in neighbour_counts
+        ),
+        dtype=bool,
+        count=len(df),
+    )
 
-    Returns
-    -------
-        updated dataframe including new columns "is_boundary" and "is_triple_junction", boolean denoting GB and TJ particles. 
-
-    """
-
-    #define parameters
-    min_neighbours_gb = parameters['min_neighbours_gb']
-    min_neighbours_tj = parameters['min_neighbours_tj']
-
-    
-    # build lookup array to map particle ID to crystal ID
-    lookup_series = df.set_index("particle")["crystal_id"] + 1 #plus one to make all crystal numbers above 0
-    max_id = df["particle"].max()
-    #print("max_id = ", max_id)
-    full_lookup = np.zeros(max_id + 2, dtype=int)
-    full_lookup[lookup_series.index] = lookup_series.values
-    # Set the dummy particle's crystal_id to 0 (indicating no crystal)
-    full_lookup[-1] = 0
-
-    # convert neighbours column to list
-    neighbor_lists = df["neighbours"].to_numpy()
-    num_particles = len(df)
-    max_neighbors = max(len(n) for n in neighbor_lists)
-    #create matrix of neighbour ids, -1 in empty spaces points to dummy particle with crystal_id 0
-    neighbors_matrix = np.full((num_particles, max_neighbors), -1, dtype=int)
-    #populate matrix with neighbour ids
-    for i, n in enumerate(neighbor_lists):
-        neighbors_matrix[i, : len(n)] = n
-
-    # create new array with neigbours crystal ID rather than particle ID
-    neighbor_crystals = full_lookup[neighbors_matrix]
-
-    # add particles own crystal to the first column
-    own_crystals = (df["crystal_id"].to_numpy()[:, np.newaxis] + 1).astype(int)
-    full_neighborhood = np.hstack((own_crystals, neighbor_crystals))
-    
-    max_val = np.max(full_neighborhood)
-    if max_val < 1:
-        max_val = 1
-        
-    crystal_id_values = np.arange(1, max_val + 1)
-    counts = np.vstack([np.bincount(row, minlength=crystal_id_values[-1] + 1)[crystal_id_values] for row in full_neighborhood])
-
-    df['is_boundary'] = np.sum(counts >= min_neighbours_gb, axis=1) >= 2
-    df['is_triple_junction'] = np.sum(counts >= min_neighbours_tj, axis=1) >= 3
 
     return df
 
-@time_it
-@error_handling
-def _find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
-    """
-    Find the coordinates of triple junctions and grain boundaries in the dataframe.
-    This uses the tracked coordinates of the particles to generate a dummy coloured
-    image. This is then processed to find the coordinates of the triple junctions and grain boundaries.
-    The Data is stored in the auxiliary dataframe because it is not a property of the particles themselves but rather a property of the system.
-    This method requires you to have run the boundary_and_tj_id method first.
+# @time_it
+# @error_handling
+# def _find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
+#     """
+#     Find the coordinates of triple junctions and grain boundaries in the dataframe.
+#     This uses the tracked coordinates of the particles to generate a dummy coloured
+#     image. This is then processed to find the coordinates of the triple junctions and grain boundaries.
+#     The Data is stored in the auxiliary dataframe because it is not a property of the particles themselves but rather a property of the system.
+#     This method requires you to have run the boundary_and_tj_id method first.
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        The dataframe containing particle data.
-    parameters : dict, optional
-        Additional parameters for processing (default is None).
+#     Parameters
+#     ----------
+#     df : pd.DataFrame
+#         The dataframe containing particle data.
+#     parameters : dict, optional
+#         Additional parameters for processing (default is None).
 
-    Returns
-    -------
-    Auxiliary DataFrame: pd.DataFrame
-        A DataFrame containing the coordinates of triple junctions and grain boundaries.
-    """
-    frame_size = parameters['crop']['_frame_size']
-    dilate_rad = get_param_val(parameters['postprocess']['find_tj_gb_coords']['dilate_rad'])
+#     Returns
+#     -------
+#     Auxiliary DataFrame: pd.DataFrame
+#         A DataFrame containing the coordinates of triple junctions and grain boundaries.
+#     """
+#     frame_size = parameters['crop']['_frame_size']
+#     dilate_rad = get_param_val(parameters['postprocess']['find_tj_gb_coords']['dilate_rad'])
 
-    f_index = kwargs['f_index']
+#     f_index = kwargs['f_index']
 
-    if f_index is None:
-        #process all frames
-        indices = df.index.unique().tolist()
-    else:
-        #Just process frame of interest
-        indices=[f_index]
+#     if f_index is None:
+#         #process all frames
+#         indices = df.index.unique().tolist()
+#     else:
+#         #Just process frame of interest
+#         indices=[f_index]
 
-    records = []
-    entity_counters = defaultdict(int)
+#     records = []
+#     entity_counters = defaultdict(int)
 
-    # 1. Seed existing data if aux_df is passed in
-    if aux_df is not None and not aux_df.empty:
-        work_df = (aux_df.reset_index() if aux_df.index.name == "frame" else aux_df)
-        for _, row in work_df.iterrows():
-            f = row["frame"]
-            et = str(row["entity_type"])
-            eid = int(row["entity_id"])
-            records.append(
-                {
-                    "frame": f,
-                    "entity_type": et,
-                    "entity_id": eid,
-                    "coords": row["coords"],
-                }
-            )
-            entity_counters[(f, et)] = max(entity_counters[(f, et)], eid + 1)
+#     # 1. Seed existing data if aux_df is passed in
+#     if aux_df is not None and not aux_df.empty:
+#         work_df = (aux_df.reset_index() if aux_df.index.name == "frame" else aux_df)
+#         for _, row in work_df.iterrows():
+#             f = row["frame"]
+#             et = str(row["entity_type"])
+#             eid = int(row["entity_id"])
+#             records.append(
+#                 {
+#                     "frame": f,
+#                     "entity_type": et,
+#                     "entity_id": eid,
+#                     "coords": row["coords"],
+#                 }
+#             )
+#             entity_counters[(f, et)] = max(entity_counters[(f, et)], eid + 1)
 
-    # 2. Main processing loop
-    for f in tqdm(indices, desc="Finding TJ and GB Coords"):
-        masks = construct_mask(df, frame_size, dilate_rad)
-        gbs = find_grain_boundaries(masks)
-        tj = find_triple_junction(gbs)
+#     # 2. Main processing loop
+#     for f in tqdm(indices, desc="Finding TJ and GB Coords"):
+#         masks = construct_mask(df, frame_size, dilate_rad)
+#         gbs = find_grain_boundaries(masks)
+#         tj = find_triple_junction(gbs)
 
-        entities = [
-            ("TJ", tj),
-            ("GB0", gbs[0] if len(gbs) > 0 else None),
-            ("GB1", gbs[1] if len(gbs) > 1 else None),
-            ("GB2", gbs[2] if len(gbs) > 2 else None),
-        ]
+#         entities = [
+#             ("TJ", tj),
+#             ("GB0", gbs[0] if len(gbs) > 0 else None),
+#             ("GB1", gbs[1] if len(gbs) > 1 else None),
+#             ("GB2", gbs[2] if len(gbs) > 2 else None),
+#         ]
 
-        for entity_type, coords in entities:
-            clean_coords = _normalize_GB_coords(coords)
+#         for entity_type, coords in entities:
+#             clean_coords = _normalize_GB_coords(coords)
 
-            key = (f, entity_type)
-            eid = entity_counters[key]
-            entity_counters[key] += 1
+#             key = (f, entity_type)
+#             eid = entity_counters[key]
+#             entity_counters[key] += 1
 
-            records.append(
-                {
-                    "frame": f,
-                    "entity_type": entity_type,
-                    "entity_id": eid,
-                    "coords": clean_coords,
-                }
-            )
+#             records.append(
+#                 {
+#                     "frame": f,
+#                     "entity_type": entity_type,
+#                     "entity_id": eid,
+#                     "coords": clean_coords,
+#                 }
+#             )
         
-    # 3. Assemble final DataFrame in a single pass
-    if not records:
-        return pd.DataFrame(columns=["entity_type", "entity_id", "coords"]).rename_axis("frame")
+#     # 3. Assemble final DataFrame in a single pass
+#     if not records:
+#         return pd.DataFrame(columns=["entity_type", "entity_id", "coords"]).rename_axis("frame")
 
-    out_df = pd.DataFrame(records)
-    out_df["entity_type"] = out_df["entity_type"].astype("string")
-    out_df["entity_id"] = out_df["entity_id"].astype("int64")
-    return out_df.set_index("frame") 
+#     out_df = pd.DataFrame(records)
+#     out_df["entity_type"] = out_df["entity_type"].astype("string")
+#     out_df["entity_id"] = out_df["entity_id"].astype("int64")
+#     return out_df.set_index("frame") 
 
 def _normalize_GB_coords(coords):
     """Fast coordinate standardizer avoiding DataFrame instantiation."""
@@ -1549,63 +1557,63 @@ def _normalize_GB_coords(coords):
     return [[float(pt[0]), float(pt[1])] for pt in coords if len(pt) >= 2]
 
 
-@time_it
-@error_handling
-def _find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
-    """
-    Find the coordinates of triple junctions and grain boundaries in the dataframe.
-    This uses the tracked coordinates of the particles to generate a dummy coloured
-    image. This is then processed to find the coordinates of the triple junctions and grain boundaries.
-    The Data is stored in the auxiliary dataframe because it is not a property of the particles themselves but rather a property of the system.
-    This method requires you to have run the boundary_and_tj_id method first.
+# @time_it
+# @error_handling
+# def _find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
+#     """
+#     Find the coordinates of triple junctions and grain boundaries in the dataframe.
+#     This uses the tracked coordinates of the particles to generate a dummy coloured
+#     image. This is then processed to find the coordinates of the triple junctions and grain boundaries.
+#     The Data is stored in the auxiliary dataframe because it is not a property of the particles themselves but rather a property of the system.
+#     This method requires you to have run the boundary_and_tj_id method first.
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        The dataframe containing particle data.
-    parameters : dict, optional
-        Additional parameters for processing (default is None).
+#     Parameters
+#     ----------
+#     df : pd.DataFrame
+#         The dataframe containing particle data.
+#     parameters : dict, optional
+#         Additional parameters for processing (default is None).
 
-    Returns
-    -------
-    Auxiliary DataFrame: pd.DataFrame
-        A DataFrame containing the coordinates of triple junctions and grain boundaries.
-    """
-    frame_size = parameters['crop']['_frame_size']
-    dilate_rad = get_param_val(parameters['postprocess']['find_tj_gb_coords']['dilate_rad'])
+#     Returns
+#     -------
+#     Auxiliary DataFrame: pd.DataFrame
+#         A DataFrame containing the coordinates of triple junctions and grain boundaries.
+#     """
+#     frame_size = parameters['crop']['_frame_size']
+#     dilate_rad = get_param_val(parameters['postprocess']['find_tj_gb_coords']['dilate_rad'])
 
-    f_index = kwargs['f_index']
+#     f_index = kwargs['f_index']
 
-    if f_index is None:
-        #process all frames
-        indices = list(set(df.index.values.tolist()))
-    else:
-        #Just process frame of interest
-        indices=[f_index]
+#     if f_index is None:
+#         #process all frames
+#         indices = list(set(df.index.values.tolist()))
+#     else:
+#         #Just process frame of interest
+#         indices=[f_index]
 
-    for f_index in tqdm(indices, desc="Finding TJ and GB Coords"):
-        t0 = time.perf_counter()
-        masks = construct_mask(df,frame_size, dilate_rad)
-        t1 = time.perf_counter()
-        gbs = find_grain_boundaries(masks)
-        t2 = time.perf_counter()
-        tj = find_triple_junction(gbs)
-        t3 = time.perf_counter()
+#     for f_index in tqdm(indices, desc="Finding TJ and GB Coords"):
+#         t0 = time.perf_counter()
+#         masks = construct_mask(df,frame_size, dilate_rad)
+#         t1 = time.perf_counter()
+#         gbs = find_grain_boundaries(masks)
+#         t2 = time.perf_counter()
+#         tj = find_triple_junction(gbs)
+#         t3 = time.perf_counter()
         
-        aux_df = add_to_aux_frame_df(aux_df,f_index,'TJ',tj)
-        aux_df = add_to_aux_frame_df(aux_df,f_index,'GB0',gbs[0])
-        aux_df = add_to_aux_frame_df(aux_df,f_index,'GB1',gbs[1])
-        aux_df = add_to_aux_frame_df(aux_df,f_index,'GB2',gbs[2])
-        t4 = time.perf_counter()
+#         aux_df = add_to_aux_frame_df(aux_df,f_index,'TJ',tj)
+#         aux_df = add_to_aux_frame_df(aux_df,f_index,'GB0',gbs[0])
+#         aux_df = add_to_aux_frame_df(aux_df,f_index,'GB1',gbs[1])
+#         aux_df = add_to_aux_frame_df(aux_df,f_index,'GB2',gbs[2])
+#         t4 = time.perf_counter()
 
 
-        print(f"\n--- Frame {f_index} Line Timings ---")
-        print(f"construct_mask:       {t1 - t0:.4f}s")
-        print(f"find_grain_boundaries:{t2 - t1:.4f}s")
-        print(f"find_triple_junction: {t3 - t2:.4f}s")
-        print(f"add_to_aux_frame_df:  {t4 - t3:.4f}s\n")
+#         print(f"\n--- Frame {f_index} Line Timings ---")
+#         print(f"construct_mask:       {t1 - t0:.4f}s")
+#         print(f"find_grain_boundaries:{t2 - t1:.4f}s")
+#         print(f"find_triple_junction: {t3 - t2:.4f}s")
+#         print(f"add_to_aux_frame_df:  {t4 - t3:.4f}s\n")
     
-    return aux_df
+#     return aux_df
 
 
 def _clean_coords(coords):
@@ -1630,24 +1638,24 @@ def _process_single_frame(args):
     idx, df_frame, frame_size, dilate_rad = args
 
     masks = construct_mask(df_frame, frame_size, dilate_rad)
-    gbs = find_grain_boundaries(masks)
+    gbs=[]
+    for mask in masks:
+        gbs.append(centerline_from_mask(mask))
+    
+    
     tj = find_triple_junction(gbs)
 
-    results = [(idx, "TJ", 0, _clean_coords(tj))]
+    results = [{"frame":idx, "entity_type":"TJ","coords":_clean_coords(tj)}]
     for gb_idx, gb_data in enumerate(gbs):
-        results.append((idx, f"GB{gb_idx}", 0, _clean_coords(gb_data)))
-
+        results.append({"frame":idx, "entity_type": f"GB{gb_idx}", "coords": _clean_coords(gb_data)})
+    
     return results
 
-@time_it
 @error_handling
 def find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
-    """Find the coordinates of triple junctions and grain boundaries in the dataframe."""
     frame_size = parameters["crop"]["_frame_size"]
     dilate_rad = get_param_val(parameters["postprocess"]["find_tj_gb_coords"]["dilate_rad"])
-
     f_index = kwargs.get("f_index")
-
     if f_index is None:
         # process all frames
         indices = list(set(df.index.values.tolist()))
@@ -1655,91 +1663,122 @@ def find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
         # Just process frame of interest
         indices = [f_index]
 
-    total_frames = len(indices)
+    results=[]
+    for f in indices:
+        res = _process_single_frame((f, df.loc[f], frame_size, dilate_rad))
+        results.extend(res)
+    
+    results_df = pd.DataFrame(results).set_index('frame')
 
-    # Pre-filter only required columns to minimize serialization overhead
-    req_cols = [c for c in ['crystal_id', 'x', 'y', 'r'] if c in df.columns]
-    slim_df = df[req_cols] if req_cols else df
+    if not aux_df.empty:
+        results_df['entity_type'] = aux_df['entity_type'].astype('string')
 
-    # Vectorized fast group slice using numpy.unique (orders of magnitude faster than df.groupby)
-    print("Indexing particle dataframe by frame...")
-    frame_dict = {}
-    try:
-        idx_arr = np.asarray(slim_df.index)
-        data_arr = slim_df.to_numpy()
-        # If sorted or mostly sorted by frame, find cut points in C without DataFrame grouping
-        order = np.argsort(idx_arr, kind='mergesort')
-        sorted_idx = idx_arr[order]
-        sorted_data = data_arr[order]
-        unique_frames, cut_indices = np.unique(sorted_idx, return_index=True)
-        slices = np.split(sorted_data, cut_indices[1:])
-        frame_dict = dict(zip(unique_frames, slices))
-    except Exception:
-        # Fallback if index format is irregular
-        frame_dict = {}
+    output_df = pd.concat([aux_df.copy(), results_df])
 
-    all_dfs = []
-    if aux_df is not None and not aux_df.empty:
-        work_aux = aux_df.copy()
-        if 'frame' in work_aux.columns and work_aux.index.name != 'frame':
-            work_aux = work_aux.set_index('frame')
-        all_dfs.append(work_aux)
+    return output_df
 
-    empty_arr = np.empty((0, 4))
+# @time_it
+# @error_handling
+# def find_tj_gb_coords(aux_df, df, *args, parameters=None, **kwargs):
+#     """Find the coordinates of triple junctions and grain boundaries in the dataframe."""
+#     frame_size = parameters["crop"]["_frame_size"]
+#     dilate_rad = get_param_val(parameters["postprocess"]["find_tj_gb_coords"]["dilate_rad"])
 
-    if total_frames <= 100:
-        batch_records = []
-        for idx in tqdm(indices, desc="Finding TJ and GB Coords (Sequential)"):
-            frame_data = frame_dict.get(idx, empty_arr)
-            res = _process_single_frame((idx, frame_data, frame_size, dilate_rad))
-            for idx_val, entity_type, entity_id, clean_coords in res:
-                batch_records.append({
-                    'frame': idx_val,
-                    'entity_type': entity_type,
-                    'entity_id': entity_id,
-                    'coords': clean_coords
-                })
-        if batch_records:
-            batch_df = pd.DataFrame(batch_records).set_index('frame')
-            batch_df['entity_type'] = batch_df['entity_type'].astype('string')
-            batch_df['entity_id'] = batch_df['entity_id'].astype('int64')
-            all_dfs.append(batch_df)
+#     f_index = kwargs.get("f_index")
 
-        return pd.concat(all_dfs, axis=0) if len(all_dfs) > 1 else (all_dfs[0] if all_dfs else pd.DataFrame())
+#     if f_index is None:
+#         # process all frames
+#         indices = list(set(df.index.values.tolist()))
+#     else:
+#         # Just process frame of interest
+#         indices = [f_index]
 
-    NUM_WORKERS = max(1, (os.cpu_count() or 2) - 1)
-    BATCH_SIZE = 2000
+#     total_frames = len(indices)
 
-    # max_tasks_per_child removed to avoid costly process-spawning cycles on Windows
-    with ProcessPoolExecutor(max_workers=NUM_WORKERS) as executor:
-        with tqdm(total=total_frames, desc=f"Finding TJ and GB Coords (Parallel) workers={NUM_WORKERS}") as pbar:
-            for start_idx in range(0, total_frames, BATCH_SIZE):
-                batch_indices = indices[start_idx : start_idx + BATCH_SIZE]
-                tasks = [
-                    (idx, frame_dict.get(idx, empty_arr), frame_size, dilate_rad)
-                    for idx in batch_indices
-                ]
+#     # Pre-filter only required columns to minimize serialization overhead
+#     req_cols = [c for c in ['crystal_id', 'x', 'y', 'r'] if c in df.columns]
+#     slim_df = df[req_cols] if req_cols else df
 
-                batch_records = []
-                for result in executor.map(_process_single_frame, tasks, chunksize=100):
-                    for idx_val, entity_type, entity_id, clean_coords in result:
-                        batch_records.append({
-                            'frame': idx_val,
-                            'entity_type': entity_type,
-                            'entity_id': entity_id,
-                            'coords': clean_coords
-                        })
-                    pbar.update(1)
+#     # Vectorized fast group slice using numpy.unique (orders of magnitude faster than df.groupby)
+#     print("Indexing particle dataframe by frame...")
+#     frame_dict = {}
+#     try:
+#         idx_arr = np.asarray(slim_df.index)
+#         data_arr = slim_df.to_numpy()
+#         # If sorted or mostly sorted by frame, find cut points in C without DataFrame grouping
+#         order = np.argsort(idx_arr, kind='mergesort')
+#         sorted_idx = idx_arr[order]
+#         sorted_data = data_arr[order]
+#         unique_frames, cut_indices = np.unique(sorted_idx, return_index=True)
+#         slices = np.split(sorted_data, cut_indices[1:])
+#         frame_dict = dict(zip(unique_frames, slices))
+#         del idx_arr, data_arr, order, sorted_idx, sorted_data, unique_frames, cut_indices, slices
+#     except Exception:
+#         # Fallback if index format is irregular
+#         frame_dict = {}
 
-                if batch_records:
-                    batch_df = pd.DataFrame(batch_records).set_index('frame')
-                    batch_df['entity_type'] = batch_df['entity_type'].astype('string')
-                    batch_df['entity_id'] = batch_df['entity_id'].astype('int64')
-                    all_dfs.append(batch_df)
+#     all_dfs = []
+#     if aux_df is not None and not aux_df.empty:
+#         work_aux = aux_df.copy()
+#         if 'frame' in work_aux.columns and work_aux.index.name != 'frame':
+#             work_aux = work_aux.set_index('frame')
+#         all_dfs.append(work_aux)
 
-    if not all_dfs:
-        return pd.DataFrame()
-    return pd.concat(all_dfs, axis=0) if len(all_dfs) > 1 else all_dfs[0]
+#     empty_arr = np.empty((0, 4))
+
+#     if total_frames <= 100:
+#         batch_records = []
+#         for idx in tqdm(indices, desc="Finding TJ and GB Coords (Sequential)"):
+#             frame_data = frame_dict.get(idx, empty_arr)
+#             res = _process_single_frame((idx, frame_data, frame_size, dilate_rad))
+#             for idx_val, entity_type, entity_id, clean_coords in res:
+#                 batch_records.append({
+#                     'frame': idx_val,
+#                     'entity_type': entity_type,
+#                     'entity_id': entity_id,
+#                     'coords': clean_coords
+#                 })
+#         if batch_records:
+#             batch_df = pd.DataFrame(batch_records).set_index('frame')
+#             batch_df['entity_type'] = batch_df['entity_type'].astype('string')
+#             batch_df['entity_id'] = batch_df['entity_id'].astype('int64')
+#             all_dfs.append(batch_df)
+
+#         return pd.concat(all_dfs, axis=0) if len(all_dfs) > 1 else (all_dfs[0] if all_dfs else pd.DataFrame())
+
+#     NUM_WORKERS = max(1, (os.cpu_count() or 2) - 1)
+#     BATCH_SIZE = 2000
+
+#     # max_tasks_per_child removed to avoid costly process-spawning cycles on Windows
+#     with ProcessPoolExecutor(max_workers=NUM_WORKERS) as executor:
+#         with tqdm(total=total_frames, desc=f"Finding TJ and GB Coords (Parallel) workers={NUM_WORKERS}") as pbar:
+#             for start_idx in range(0, total_frames, BATCH_SIZE):
+#                 batch_indices = indices[start_idx : start_idx + BATCH_SIZE]
+#                 tasks = [
+#                     (idx, frame_dict.pop(idx, empty_arr), frame_size, dilate_rad)
+#                     for idx in batch_indices
+#                 ]
+
+#                 batch_records = []
+#                 for result in executor.map(_process_single_frame, tasks, chunksize=100):
+#                     for idx_val, entity_type, entity_id, clean_coords in result:
+#                         batch_records.append({
+#                             'frame': idx_val,
+#                             'entity_type': entity_type,
+#                             'entity_id': entity_id,
+#                             'coords': clean_coords
+#                         })
+#                     pbar.update(1)
+
+#                 if batch_records:
+#                     batch_df = pd.DataFrame(batch_records).set_index('frame')
+#                     batch_df['entity_type'] = batch_df['entity_type'].astype('string')
+#                     batch_df['entity_id'] = batch_df['entity_id'].astype('int64')
+#                     all_dfs.append(batch_df)
+
+#     if not all_dfs:
+#         return pd.DataFrame()
+#     return pd.concat(all_dfs, axis=0) if len(all_dfs) > 1 else all_dfs[0]
     
 ######################################################
 

@@ -16,15 +16,15 @@ if __name__ == '__main__':
 
     #settings = "E:\\RawData\\Joe\\grain_boundarys\\Triple_H\\87g\\12h_static\\4400_-2500\\oldpttest\\set.param"
      
-    settings = "E:\\RawData\\Joe\\grain_boundarys\\Triple_H\\playing_with_fitting\\contour.param"
+    settings = "E:\\RawData\\Joe\\grain_boundarys\\Triple_H\\playing_with_fitting\\contour_tj.param"
 
     pathlist = [path0, path1, path2]
 
-    for path in pathlist:
-        print("\n ======================================\n "+ path + '  start \n ====================================== \n')  
-        batchprocess(path, settings)
+    # for path in pathlist:
+    #     print("\n ======================================\n "+ path + '  start \n ====================================== \n')  
+    #     batchprocess(path, settings)
 
     # print("\n ======================================\n "+ path2 + '  start \n ====================================== \n')  
-    # batchprocess(path2+"*.MP4", settings)
+    # batchprocess(path2, settings)
 
-    # track_gui(movie_filename=path0,settings_filename=settings)
+    track_gui(movie_filename=path2,settings_filename=settings)

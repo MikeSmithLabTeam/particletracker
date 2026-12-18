@@ -122,13 +122,20 @@ class PTWorkflow:
             if lock_part < 1:
                 self.link.link_trajectories(
                     f_index=f_index, lock_part=lock_part)
+                if f_index is None:
+                    self.data.track_store.clear_df()
 
             if lock_part < 2:
                 self.pp.process(f_index=f_index, lock_part=lock_part)
+                if f_index is None:
+                    self.data.link_store.clear_df()
 
             if lock_part < 3:
                 annotated_frame = self.an.annotate(
                     f_index=f_index, lock_part=lock_part)
+                if f_index is None:
+                    self.data.post_store.clear_df()
+                    self.data.aux_store.clear_df()
             else:
                 annotated_frame = self.frame
             if f_index is None:
@@ -145,6 +152,28 @@ class PTWorkflow:
             annotated_frame = self.frame
 
         return annotated_frame, proc_frame
+
+    def close(self):
+        """Release video capture handles and cached dataframes."""
+        if getattr(self, 'cap', None) is not None:
+            try:
+                self.cap.close()
+            except Exception:
+                pass
+            self.cap = None
+        if getattr(self, 'data', None) is not None:
+            for store in getattr(self.data, '_stores', []):
+                if store is not None:
+                    store.clear_df()
+                    store.clear_temp_df()
+        self.frame = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return None
 
 def move_final_data(movie_filename):
     path, filename = os.path.split(movie_filename)

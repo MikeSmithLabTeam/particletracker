@@ -213,6 +213,80 @@ def test_difference_mean_median_and_rate_with_particle_time_series():
     assert np.isclose(rate_output.loc[1, 'x_rate'], 2.0 / 3.0)
     
     
+def test_boundary_and_tj_id_flags_crystal_pairs_from_neighbours():
+    df = pd.DataFrame({
+        'particle': range(8),
+        'crystal_id': [0, 0, 0, 1, 1, 2, 2, 2],
+        'neighbours': [
+            [1, 2, 3, 4, 5, 6, 7],
+            [0, 2, 3, 4],
+            [0, 3, 5],
+            [], [], [], [], []
+        ]
+    }, index=[0] * 8)
+    parameters = {
+        'postprocess': {
+            'boundary_and_tj_id': {
+                'min_neighbours_gb': 1,
+                'min_neighbours_tj': 1
+            }
+        }
+    }
+
+    output = pp.boundary_and_tj_id(
+        df.copy(),
+        parameters=parameters,
+        section='postprocess',
+        call_num=None,
+        f_index=0
+    )
+
+    assert output[['gb01', 'gb02', 'gb12']].iloc[0].tolist() == [True, True, True]
+    assert output.loc[:, 'is_boundary'].iloc[0]
+    assert output.loc[:, 'is_triple_junction'].iloc[0]
+    assert output.loc[:, 'triple_jn'].iloc[0]
+    assert output.loc[:, 'gb01'].iloc[1]
+    assert not output.loc[:, 'gb02'].iloc[1]
+    assert not output.loc[:, 'is_triple_junction'].iloc[1]
+    assert not output.loc[:, 'triple_jn'].iloc[1]
+    assert not output.loc[:, 'is_boundary'].iloc[2]
+    assert not output.loc[:, 'is_triple_junction'].iloc[2]
+
+
+def test_boundary_and_tj_id_creates_pair_columns_across_frames():
+    df = pd.DataFrame({
+        'particle': [0, 1, 2, 3] * 2,
+        'crystal_id': [0, 0, 1, 1, 1, 1, 2, 2],
+        'neighbours': [
+            [1, 2], [], [], [],
+            [1, 2], [], [], []
+        ]
+    }, index=[0] * 4 + [1] * 4)
+    parameters = {
+        'postprocess': {
+            'boundary_and_tj_id': {
+                'min_neighbours_gb': 0,
+                'min_neighbours_tj': 0
+            }
+        }
+    }
+
+    output = pp.boundary_and_tj_id(
+        df.copy(),
+        parameters=parameters,
+        section='postprocess',
+        call_num=None,
+        f_index=None
+    )
+
+    assert {'gb01', 'gb02', 'gb12'}.issubset(output.columns)
+    assert output.loc[0, 'gb01'].iloc[0]
+    assert not output.loc[0, 'gb12'].any()
+    assert not output.loc[1, 'gb01'].any()
+    assert output.loc[1, 'gb12'].iloc[0]
+    assert not output['gb02'].any()
+
+
 def test_tj_gb_coords():
     
 
